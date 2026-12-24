@@ -6,7 +6,7 @@ The S10 carries two RoboSense Airy lidars, driven by ``rslidar_sdk`` on the NX
 (``~/rslidar_ws``). That SDK already publishes standard ``sensor_msgs/PointCloud2``:
 
     /airy_201/points  (frame ``airy_201``) — front lidar, RELIABLE, VERTICAL scan (default source)
-    /airy_202/points  (frame ``airy_202``) — back lidar,  RELIABLE, HORIZONTAL 360-deg scan
+    /airy_202/points  (frame ``airy_202``) — back lidar,  RELIABLE, VERTICAL mount facing backward
 
 The robot's own ``/LIDAR/POINTS`` is the LIO-fused cloud and only publishes
 while the onboard perception stack runs; it is the alternative when available.
@@ -15,6 +15,13 @@ Because the two lidars live in different frames, this primitive exposes ONE
 lidar (configurable) as ``robonix/primitive/lidar/lidar3d`` — merging two
 frames into a single cloud needs a TF transform and is left to a fused source
 (e.g. ``/LIDAR/POINTS``) rather than done here.
+
+When the deployment sets ``scan_topic``, the primitive additionally declares
+the deployment merger's 2D scan (``lio_cloud_merge.py`` → ``/scanner/scan_nav``)
+as ``robonix/primitive/lidar/lidar``. 2D-only engines such as slam_toolbox
+cannot consume PointCloud2, so they bind that contract instead. Leaving
+``scan_topic`` unset keeps the primitive 3D-only, so deployments without the
+merger are unaffected.
 """
 from __future__ import annotations
 
@@ -23,7 +30,7 @@ import os
 
 from robonix_api import Primitive, Ok, Deferred
 
-from sensor_msgs.msg import PointCloud2  # type: ignore
+from sensor_msgs.msg import LaserScan, PointCloud2  # type: ignore
 
 logging.basicConfig(
     level=os.environ.get("LYNX_LOG_LEVEL", "INFO"),
@@ -39,15 +46,31 @@ def init(cfg):
     topic = cfg.get("points_topic", "/airy_201/points")
     qos = cfg.get("qos", "reliable")
     timeout = float(cfg.get("sentinel_timeout_s", 15.0))
+    # Optional 2D plane for engines that cannot consume a cloud (slam_toolbox).
+    # Empty means this deployment has no 2D scan to expose.
+    scan_topic = str(cfg.get("scan_topic", "") or "").strip()
+    scan_qos = str(cfg.get("scan_qos", "best_effort"))
 
     if not lynx_lidar.wait_for_topic(topic, PointCloud2, timeout):
         return Deferred(
             f"no sensor_msgs/PointCloud2 received on {topic} within {timeout}s "
             "(is rslidar_sdk running and the lidar returning points?)"
         )
+    # Both streams are confirmed before either contract is declared, so a
+    # half-ready provider never advertises an endpoint that has no data.
+    if scan_topic and not lynx_lidar.wait_for_topic(scan_topic, LaserScan, timeout):
+        return Deferred(
+            f"no sensor_msgs/LaserScan received on {scan_topic} within "
+            f"{timeout}s (scan_topic is configured; is lio_cloud_merge.py "
+            "running?)"
+        )
 
     lynx_lidar.declare_ros2_topic("robonix/primitive/lidar/lidar3d", topic, qos=qos)
-    log.info("lynx_lidar ready: lidar3d=%s (qos=%s)", topic, qos)
+    if scan_topic:
+        lynx_lidar.declare_ros2_topic(
+            "robonix/primitive/lidar/lidar", scan_topic, qos=scan_qos)
+    log.info("lynx_lidar ready: lidar3d=%s (qos=%s)%s", topic, qos,
+             f", lidar2d={scan_topic} (qos={scan_qos})" if scan_topic else "")
     return Ok()
 
 
